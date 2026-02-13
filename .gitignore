@@ -1,0 +1,10 @@
+# Environment variables
+.env
+.env.example
+all_files_content.txt
+notes.py
+
+# Python virtual environment
+venv/
+__pycache__/
+*.pyc

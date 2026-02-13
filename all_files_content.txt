@@ -1,0 +1,2563 @@
+.env :
+# .env.example
+GOOGLE_API_KEY=AIzaSyCeC00ixNp6GyXwFRgK9W5tRCbfUKGbsu8
+MODEL_NAME=gemini-2.0-flash
+FLASK_ENV=development
+FLASK_APP=app.py
+
+--------------------------------------------------
+
+app.py :
+# --- IMPORTS ---
+from flask import Flask, render_template, request, jsonify
+import google.generativeai as genai
+import re
+# from io import StringIO <- REMOVED UNUSED IMPORT
+from difflib import SequenceMatcher
+import time
+import os
+from dotenv import load_dotenv
+
+# --- LOAD ENVIRONMENT VARIABLES ---
+load_dotenv()
+
+app = Flask(__name__)
+
+# --- CONFIGURATION FROM ENVIRONMENT VARIABLES ---
+API_KEY = os.getenv("GOOGLE_API_KEY")
+MODEL_NAME = os.getenv("MODEL_NAME")
+
+# --- VALIDATION ---
+if not API_KEY or API_KEY == "PASTE_YOUR_NEW_GOOGLE_API_KEY_HERE":
+    raise ValueError("No GOOGLE_API_KEY found or placeholder is used. Please set it in your .env file.")
+if not MODEL_NAME:
+    raise ValueError("No MODEL_NAME found in environment variables. Please set it in your .env file.")
+
+# --- INITIALIZE GOOGLE AI CLIENT (ONCE AT STARTUP) ---
+try:
+    genai.configure(api_key=API_KEY)
+    model = genai.GenerativeModel(MODEL_NAME)
+    app.logger.info(f"Successfully configured Generative AI model: {MODEL_NAME}")
+except Exception as e:
+    app.logger.error(f"Failed to configure Google AI client: {e}")
+    # Depending on the desired behavior, you might want to exit or handle this differently.
+    # For now, we'll let it raise an exception on the first request.
+    model = None
+
+# --- DATA LOADING AND PARSING FUNCTIONS ---
+def load_college_text_data(file_path):
+    """Load college data from a text file as a string."""
+    try:
+        with open(file_path, 'r', encoding='utf-8') as file:
+            return file.read()
+    except FileNotFoundError:
+        app.logger.warning(f"Data file not found: {file_path}. Please run scrape.py to generate it.")
+        return f"Data for this college ({file_path}) is currently unavailable."
+
+def parse_student_records(file_path):
+    """Parse a text file into a structured list of student records."""
+    students = []
+    current_branch = None
+    current_batch = None
+    try:
+        with open(file_path, 'r', encoding='utf-8') as file:
+            for line in file:
+                line = line.strip()
+                if line.startswith("==============================================="):
+                    continue
+                if "Branch Students" in line and "Batch" in line:
+                    # More robust regex to capture various headings
+                    match = re.search(r"about\s+(.*?)\s*\((.*?)\)\s*Branch Students\s*(\d{4}-\d{4})\s*Batch", line, re.IGNORECASE)
+                    if match:
+                        current_branch = match.group(2).strip()
+                        current_batch = match.group(3).strip()
+                elif line.startswith("S.NO,Name,Registration Number"):
+                    continue
+                elif line:
+                    parts = line.split(',')
+                    if len(parts) >= 3:
+                        s_no = parts[0].strip()
+                        reg_no = parts[-1].strip().upper()
+                        name = ','.join(parts[1:-1]).strip()
+                        students.append({
+                            'branch': current_branch,
+                            'batch': current_batch,
+                            's_no': s_no,
+                            'name': name,
+                            'reg_no': reg_no
+                        })
+    except FileNotFoundError:
+        # This case is handled by the calling function, but we log it here too.
+        app.logger.error(f"Could not parse student records because file does not exist: {file_path}")
+    except Exception as e:
+        app.logger.error(f"Error parsing student data from {file_path}: {e}")
+    return students
+
+# --- LOAD ALL COLLEGE DATA AT STARTUP ---
+def load_all_data():
+    """Loads all college data sources into a central dictionary."""
+    college_configs = {
+        "vignannirula": {"name": "Vignan Nirula", "data_file": "vignannirula.txt"},
+        "vignanlara": {"name": "Vignan Lara", "data_file": "vignanlara.txt"}
+    }
+    
+    loaded_data = {}
+    for college_id, config in college_configs.items():
+        data_file = config["data_file"]
+        loaded_data[college_id] = {
+            "name": config["name"],
+            "raw_data": load_college_text_data(data_file),
+            "student_records": parse_student_records(data_file)
+        }
+        app.logger.info(f"Loaded data for {config['name']}: {len(loaded_data[college_id]['student_records'])} student records.")
+    return loaded_data
+
+college_data_sources = load_all_data()
+
+# --- HELPER FUNCTIONS ---
+def extract_potential_identifiers(query):
+    reg_no_pattern = r'\b(?:\d{5}[A-Za-z]\d{4}|\d{5}[A-Za-z]\d{2}[A-Za-z]\d)\b'
+    name_pattern = r'\b[A-Za-z][a-zA-Z]+(?: [A-Za-z][a-zA-Z]+)+\b'
+    reg_nos = re.findall(reg_no_pattern, query, re.IGNORECASE)
+    names = re.findall(name_pattern, query, re.IGNORECASE)
+    return reg_nos, names
+
+def find_students_by_reg_no(student_records, reg_no):
+    reg_no = reg_no.upper().strip()
+    return [student for student in student_records if student['reg_no'] == reg_no]
+
+def find_students_by_name(student_records, name, threshold=0.5):
+    name = name.lower().strip()
+    matching_students = []
+    for student in student_records:
+        student_name = student['name'].lower()
+        ratio = SequenceMatcher(None, name, student_name).ratio()
+        if ratio >= threshold:
+            matching_students.append(student)
+    return matching_students
+
+# This regex formatting is a clever way to handle markdown inconsistencies. No changes needed here.
+_regex_patterns = [
+    (re.compile(r'(?<!#)#(?!#)'), '\n# '),
+    (re.compile(r'(?<!#)##(?!#)'), '\n## '),
+    (re.compile(r'(?<!#)###(?!#)'), '\n### '),
+    (re.compile(r'(?<![-*])\n[-*](?![-*])'), '\n\n* '),
+    (re.compile(r'(?<!\d\.)\n\d\.(?!\d\.)'), '\n\n1. '),
+    (re.compile(r'(\|[^\n]+\|)\n(?!\||\s*[-:])'), r'\1\n|' + '-' * 20 + '|\n'),
+    (re.compile(r'```(\w+)?\n'), r'\n```\1\n'),
+    (re.compile(r'\n```\n'), r'\n```\n\n')
+]
+
+def format_markdown_response(text):
+    for pattern, repl in _regex_patterns:
+        text = pattern.sub(repl, text)
+    return text
+
+def generate_with_retry(model_instance, prompt, retries=3, delay=2):
+    for attempt in range(1, retries + 1):
+        try:
+            # Use the pre-configured model instance
+            response = model_instance.generate_content(
+                prompt,
+                generation_config={"temperature": 1, "top_k": 40, "top_p": 0.95, "max_output_tokens": 1800}
+            )
+            return response
+        except Exception as e:
+            app.logger.error(f"Attempt {attempt} failed during content generation: {e}")
+            if attempt == retries:
+                raise
+            time.sleep(delay)
+
+# --- ROUTES ---
+@app.route('/')
+def home():
+    return render_template('index.html')
+
+@app.route('/api/chat', methods=['POST'])
+def chat():
+    # Check if the model was initialized successfully
+    if model is None:
+        return jsonify({'response': "Error: The AI model is not configured. Please check the server logs.", 'status': 'error'}), 503
+
+    try:
+        data = request.json
+        user_message = data.get('message', '').strip()
+        if not user_message:
+            return jsonify({'response': "Please enter a valid question.", 'status': 'error'}), 400
+
+        # --- DYNAMIC COLLEGE SELECTION ---
+        college_id = data.get('college', 'vignannirula').lower()
+        selected_college = college_data_sources.get(college_id)
+        
+        if not selected_college:
+             return jsonify({'response': "Invalid college selected. Please refresh and try again.", 'status': 'error'}), 400
+
+        college_name = selected_college["name"]
+        college_data = selected_college["raw_data"]
+        student_records = selected_college["student_records"]
+        chatbot_persona = f"{college_name} AI"
+
+        prev_message = data.get('prev_message', '').strip()
+        language = data.get('language', 'English')
+
+        reg_nos, names = extract_potential_identifiers(user_message)
+        specific_context = ""
+        if reg_nos:
+            for reg_no in reg_nos:
+                matching_students = find_students_by_reg_no(student_records, reg_no)
+                if matching_students:
+                    student = matching_students[0]
+                    specific_context += f"**Student Details:**\n- Name: {student['name']}\n- Registration Number: {student['reg_no']}\n- Branch: {student['branch']}\n- Batch: {student['batch']}\n\n"
+                else:
+                    specific_context += f"No student found with registration number {reg_no}.\n\n"
+        elif names:
+            for name in names:
+                matching_students = find_students_by_name(student_records, name)
+                if matching_students:
+                    for student in matching_students:
+                        specific_context += f"**Student Details:**\n- Name: {student['name']}\n- Registration Number: {student['reg_no']}\n- Branch: {student['branch']}\n- Batch: {student['batch']}\n\n"
+                else:
+                    specific_context += f"No student found with a similar name to '{name}'.\n\n"
+        
+        # --- DYNAMIC PROMPT BUILDING ---
+        contextual_prompt = (
+            f"College Data for {college_name}: {college_data}\n\n\n"
+            "### Instructions:\n"
+            f"- You are **{chatbot_persona}**, a helpful AI chatbot for {college_name}.\n"
+            "- Provide **accurate**, **concise**, and **user-friendly** responses.\n"
+            "- **Carefully analyze all information** in the provided college data. **Double-check for consistency and correctness!** 🔍\n"
+            "- Base your answer strictly on the provided college data.\n"
+            # --- MODIFIED SECTION START ---
+            f"- **Crucial Rule:** Regardless of the user's language, you MUST generate your entire response exclusively in the **{language}** language. Do not use any other language.\n"
+            # --- MODIFIED SECTION END ---
+            "- **Important:** Always verify that registration numbers, student names, branch names, etc., exactly match the college data.\n"
+            "- Interact with users in a human-like manner with relevant emojis.\n"
+            "- Do not generate programming code in your response.\n"
+            "- If images or documents are relevant, provide their links from the data to be displayed on the frontend.\n"
+            f"**Specific Student Details Found:**\n{specific_context}\n\n"
+            "- If specific details weren't found above, search the complete college data for the requested information.\n"
+            "- First, understand the user's query correctly, then provide the best and most accurate answer by deeply analyzing the complete college data.\n"
+            "- Ensure your answer is well-formatted with markdown (bold, lists, etc.).\n"
+            f"**User's Prompt is :** {user_message}\n\n**Answer:**"
+        )
+        if prev_message:
+            contextual_prompt = prev_message + "\n\n" + contextual_prompt
+
+        try:
+            # Pass the globally initialized model to the retry function
+            response = generate_with_retry(model, contextual_prompt)
+        except Exception as gen_err:
+            app.logger.error(f"Content generation failed after retries: {gen_err}")
+            return jsonify({'response': "Network error: Unable to generate a response. Please try again later.", 'status': 'error'}), 500
+
+        formatted_response = format_markdown_response(response.text.strip())
+        return jsonify({'response': formatted_response, 'status': 'success'})
+
+    except Exception as e:
+        app.logger.error(f"Error in chat endpoint: {e}")
+        return jsonify({'response': "An internal error occurred. Please try again.", 'status': 'error'}), 500
+
+if __name__ == '__main__':
+    app.run()
+
+--------------------------------------------------
+
+Procfile :
+web: gunicorn app:app
+
+
+--------------------------------------------------
+
+requirements.txt :
+# Web Framework & Server
+Flask>=2.0.1
+gunicorn>=20.1.0
+Werkzeug>=2.0.1
+
+# Google AI
+google-generativeai>=0.3.0
+
+# Web Scraping & HTTP Requests
+beautifulsoup4>=4.9.3
+lxml>=4.6.3
+requests>=2.31.0
+
+# Environment Management
+python-dotenv>=0.19.0
+
+--------------------------------------------------
+
+scrape.py :
+import requests
+from bs4 import BeautifulSoup
+from urllib.parse import urljoin, quote
+
+# ==============================================================================
+# STATIC HISTORICAL DATA & IMPORTANT LINKS
+# ==============================================================================
+
+vignannirula_history_data = """
+=============================================== Vignan's Nirula College History & Overview ===========================================
+
+# Basic Profile & Origin
+- Full name: Vignan’s Nirula Institute of Technology & Science for Women (VNITSW)
+- Location: Guntur, Andhra Pradesh.
+- Type: All-women’s technical college.
+- Established: 2008 under the aegis of Lavu Educational Society.
+- Campus Size: Approximately 5.25 acres.
+- Approvals & Affiliation: Approved by AICTE, affiliated with Jawaharlal Nehru Technological University, Kakinada (JNTUK).
+
+# Courses & Departments
+- Undergraduate (B.Tech): Computer Science & Engineering, Information Technology, Electronics & Communication Engineering, Electrical & Electronics Engineering, Data Science, Artificial Intelligence & Machine Learning.
+- Postgraduate (PG): M.Tech and MBA.
+- Admissions: 70% via AP EAMCET (or equivalent) and 30% under management quota (Category B). Accepts JEE Main, AP PGECET, GATE, and AP ICET for relevant courses.
+
+# Infrastructure & Facilities
+- Facilities: Laboratories, computer centers, library, hostels (accommodating ~800 students), and an auditorium (seating ~250).
+- Transport: The college has a fleet of 20 buses for transportation.
+
+# Important Links & Resources
+- Placement Statistics PDF: https://vignannirula.org/placements/stat.pdf
+- Governing Body Image: https://vignannirula.org/images/gbdy.png
+- Admission Procedure PDF: https://vignannirula.org/ADMPROCESS1.pdf
+- Bus Transportation Image: https://vignannirula.org/images/transport1.png
+- Admissions Documents Page: https://vignannirula.org/acregu.php
+"""
+
+vignanlara_history_data = """
+=============================================== Vignan's Lara College History & Overview ===========================================
+
+# Overview
+- Full name: Vignan’s Lara Institute of Technology & Science (VLITS)
+- Established: 2007
+- Type: Private engineering college
+- Affiliation: Jawaharlal Nehru Technological University, Kakinada (JNTUK)
+- Approvals and accreditations: Approved by AICTE, NBA accredited, NAAC A+ Grade, UGC 2(f) recognition.
+- Location: Vadlamudi, Chebrolu Mandal, Guntur District, Andhra Pradesh.
+
+# Founding & Vision
+- Founder: Dr. Lavu Rathaiah, who is also involved in other Vignan institutions.
+- Vision: To provide quality technical education on par with global standards.
+
+# Admissions, Fees & Regulations
+- Admission: Primarily through the EAMCET state entrance exam (Category A, 70% seats) and management quota (Category B, 30% seats).
+- Eligibility: Intermediate (12th grade) with Physics, Chemistry, and Maths.
+
+# Placements
+- Placement highlights: Many students have been placed in top companies like Amazon, Microsoft, and IBM.
+
+# Important Links & Resources
+- Campus Recruiters Image: https://vignanlara.org/images/logo/clogos.jpg
+"""
+
+# ==============================================================================
+# VIGNAN NIRULA COLLEGE URLS
+# ==============================================================================
+vignannirula_urls_data = [
+    {"heading": "About Vignan's Nirula Institute of Technology & Science for Women", "url": "https://vignannirula.org/about-us", "extract_type": "p_li_ol"},
+    {"heading": "VNITSW Chairman Information", "url": "https://vignannirula.org/chairman.php", "extract_type": "div", "class": "chairman-info"},
+    {"heading": "VNITSW CSE Branch Students 2022-2026 Batch", "url": "https://vignannirula.org/students/cse?batch=2022-2026", "extract_type": "table"},
+    {"heading": "VNITSW ECE Branch Students 2022-2026 Batch", "url": "https://vignannirula.org/students/ece?batch=2022-2026", "extract_type": "table"},
+    {"heading": "VNITSW CSE Faculty", "url": "https://vignannirula.org/faculty/cse", "extract_type": "div", "class": "item"},
+    {"heading": "VNITSW ECE Faculty", "url": "https://vignannirula.org/faculty/ece", "extract_type": "div", "class": "item"},
+    {"heading": "Vignan Nirula Governing Body", "url": "https://vignannirula.org/gbody.php", "extract_type": "table"},
+    {"heading": "Vignan Nirula Academic Committee", "url": "https://vignannirula.org/acadamicommitte.php", "extract_type": "table"},
+    {"heading": "Vignan Nirula Finance Committee", "url": "https://vignannirula.org/Finance.php", "extract_type": "table"},
+    {"heading": "Vignan Nirula Student Activities Committee (SAC)", "url": "https://vignannirula.org/sac.php", "extract_type": "table"},
+    {"heading": "Vignan Nirula Student Welfare Committee (SWC)", "url": "https://vignannirula.org/swc.php", "extract_type": "table"},
+    {"heading": "Vignan Nirula Scholarship Committee (SC)", "url": "https://vignannirula.org/sc.php", "extract_type": "table"},
+    {"heading": "Vignan Nirula Institute Newsletter Committee (INC)", "url": "https://vignannirula.org/inc.php", "extract_type": "table"},
+    {"heading": "Vignan Nirula Discipline Committee (DC)", "url": "https://vignannirula.org/dc.php", "extract_type": "table"},
+    {"heading": "Vignan Nirula Website Maintenance Committee (WMC)", "url": "https://vignannirula.org/wmc.php", "extract_type": "table"},
+    {"heading": "Vignan Nirula Purchase Committee (PC)", "url": "https://vignannirula.org/pc.php", "extract_type": "table"},
+    {"heading": "Vignan Nirula Courses Offered", "url": "https://vignannirula.org/courseS.php", "extract_type": "p_li_ol"},
+    {"heading": "About VNITSW Computer Science and Engineering (CSE)", "url": "https://vignannirula.org/csc.php", "extract_type": "p_li_ol"},
+    {"heading": "About VNITSW Electronics and Communication Engineering (ECE)", "url": "https://vignannirula.org/ece.php", "extract_type": "p_li_ol"},
+    {"heading": "About VNITSW Information Technology (IT)", "url": "https://vignannirula.org/it.php", "extract_type": "p_li_ol"},
+    {"heading": "About VNITSW Electrical & Electronics Engineering (EEE)", "url": "https://vignannirula.org/eee.php", "extract_type": "p_li_ol"},
+    {"heading": "About VNITSW CSE-Artificial Intelligence and Machine Learning", "url": "https://vignannirula.org/cscaiml.php", "extract_type": "p_li_ol"},
+    {"heading": "About VNITSW CSE-Data Science", "url": "https://vignannirula.org/cscds.php", "extract_type": "p_li_ol"},
+    {"heading": "About VNITSW Basic Sciences & Humanities", "url": "https://vignannirula.org/bsh.php", "extract_type": "p_li_ol"},
+    {"heading": "About VNITSW MBA Program", "url": "https://vignannirula.org/mba.php", "extract_type": "p_li_ol"},
+]
+
+# ==============================================================================
+# VIGNAN LARA COLLEGE URLS
+# ==============================================================================
+vignanlara_urls_data = [
+    {"heading": "Vignan's LARA Institute of Technology & Science Chairman Information", "url": "https://www.vignanlara.org/chairman.php", "extract_type": "div", "class": "chairman-info"},
+    {"heading": "Vignan's LARA Institute of Technology & Science CSE Branch Students 2022-2026 Batch", "url": "https://www.vignanlara.org/cse/students?batch=2022", "extract_type": "table"},
+    {"heading": "Vignan's LARA Institute of Technology & Science CSE Faculty", "url": "https://www.vignanlara.org/cse/faculty.php", "extract_type": "div", "class": "item"},
+    {"heading": "About Vignan's Lara Institute of Technology & Science", "url": "https://www.vignanlara.org/aboutus/about-vlits.php", "extract_type": "p_li_ol"},
+    {"heading": "Vignan Lara Governing Body", "url": "https://www.vignanlara.org/aboutus/gbody.php", "extract_type": "table"},
+    {"heading": "Vignan Lara Academic Council", "url": "https://www.vignanlara.org/aboutus/academiccouncil.php", "extract_type": "table"},
+    {"heading": "Vignan Lara Board of Studies", "url": "https://www.vignanlara.org/aboutus/bos.php", "extract_type": "table"},
+    {"heading": "Vignan Lara Admission Criteria and Procedure", "url": "https://www.vignanlara.org/admissions/eligibility.php", "extract_type": "p_li_ol"},
+    {"heading": "Vignan Lara Programs Offered", "url": "https://www.vignanlara.org/admissions/available.php", "extract_type": "table"},
+    {"heading": "Vignan Lara Intake and Fee Details", "url": "https://www.vignanlara.org/admissions/intake.php", "extract_type": "table"},
+    {"heading": "Vignan Lara Examination Cell Information", "url": "https://www.vignanlara.org/examcell/ep.php", "extract_type": "p_li_ol"},
+    {"heading": "Vignan Lara Exam Cell Staff", "url": "https://www.vignanlara.org/examcell/es.php", "extract_type": "table"},
+    {"heading": "Vignan Lara Training and Placement Cell", "url": "https://www.vignanlara.org/placements/T&PCell.php", "extract_type": "p_li_ol"},
+    {"heading": "Vignan Lara Awards and Recognition", "url": "https://www.vignanlara.org/sesres/awac.php", "extract_type": "table"},
+]
+
+
+# ==============================================================================
+# SCRAPING LOGIC
+# ==============================================================================
+
+def scrape_faculty(soup, base_url):
+    """
+    Scrapes faculty details from a BeautifulSoup object.
+    Extracts each faculty member's image URL, name, and qualifications.
+
+    Args:
+        soup (BeautifulSoup): The parsed HTML content of the page.
+        base_url (str): The base URL of the page for resolving relative image paths.
+
+    Returns:
+        list: A list of dictionaries, where each dictionary represents a faculty member.
+    """
+    faculty_items = soup.find_all("div", class_="item")
+    faculty_data = []
+    
+    for item in faculty_items:
+        # Extract image URL
+        thumb_div = item.find("div", class_="thumb")
+        img_tag = thumb_div.find("img") if thumb_div else None
+        image_url = img_tag["src"] if img_tag and "src" in img_tag.attrs else ""
+        image_url = urljoin(base_url, image_url) # Make URL absolute
+        image_url = quote(image_url, safe=':/') # Encode special characters
+        
+        # Extract name and qualifications
+        info_div = item.find("div", class_="info")
+        name = ""
+        qualifications = ""
+        if info_div:
+            big_tag = info_div.find("big")
+            b_tag = big_tag.find("b") if big_tag else None
+            if b_tag:
+                name = b_tag.get_text(strip=True)
+            info_text = info_div.get_text(separator="\n", strip=True)
+            parts = info_text.split("\n")
+            if len(parts) >= 2:
+                qualifications = parts[1]
+        
+        faculty_data.append({
+            "image_url": image_url, 
+            "name": name, 
+            "qualifications": qualifications
+        })
+    return faculty_data
+
+def table_to_csv(table):
+    """
+    Converts a BeautifulSoup <table> element into a CSV formatted string.
+
+    Args:
+        table (Tag): A BeautifulSoup Tag object representing an HTML table.
+
+    Returns:
+        str: A string containing the table data in CSV format.
+    """
+    rows = table.find_all('tr')
+    csv_lines = []
+    for row in rows:
+        cells = row.find_all(['td', 'th'])
+        cell_texts = []
+        for cell in cells:
+            # Get text and clean it up
+            text = cell.get_text(strip=True)
+            # Handle quotes for CSV compatibility
+            text = text.replace('"', '""')
+            if any(c in text for c in [',', '\n', '"']):
+                text = f'"{text}"'
+            cell_texts.append(text)
+        csv_line = ",".join(cell_texts)
+        csv_lines.append(csv_line)
+    return "\n".join(csv_lines)
+
+def fetch_and_extract(url, extract_type, class_name=None):
+    """
+    Fetches content from a URL and extracts data based on specified rules.
+
+    Args:
+        url (str): The URL to scrape.
+        extract_type (str): The type of data to extract ('table', 'p_li_ol', 'div', etc.).
+        class_name (str, optional): The CSS class to target for 'div' extraction.
+
+    Returns:
+        str: The extracted and formatted content, or an error message if scraping fails.
+    """
+    try:
+        # Set a timeout to prevent the script from hanging indefinitely
+        response = requests.get(url, timeout=15)
+        # Check for HTTP errors (like 404 Not Found, 500 Internal Server Error)
+        if response.status_code != 200:
+            return f"Error: Failed to retrieve content from {url} (Status code: {response.status_code})\n"
+    except requests.exceptions.RequestException as e:
+        return f"Error: Could not fetch URL {url}. Reason: {e}\n"
+
+    soup = BeautifulSoup(response.content, 'html.parser')
+    content = ""
+
+    # Special handler for faculty pages
+    if extract_type == "div" and class_name == "item":
+        faculty_data = scrape_faculty(soup, url)
+        if not faculty_data:
+            return f"Info: No faculty data found at {url} with class '{class_name}'.\n"
+        for faculty in faculty_data:
+            content += f"Faculty Name: {faculty['name']}\n"
+            content += f"Faculty Image: {faculty['image_url']}\n"
+            content += f"Qualifications: {faculty['qualifications']}\n"
+            content += "-" * 40 + "\n"
+        return content
+
+    # Generic handlers for other types
+    elements = []
+    if extract_type == "table":
+        elements = soup.find_all('table')
+        if not elements: return f"Info: No tables found at {url}.\n"
+        return "\n\n".join([table_to_csv(table) for table in elements]) + "\n"
+    
+    elif extract_type == "p_li_ol":
+        elements = soup.find_all(['p', 'li', 'ol'])
+    
+    elif extract_type == "div" and class_name:
+        elements = soup.find_all('div', class_=class_name)
+        
+    else:
+        return f"Error: Unsupported extraction type '{extract_type}' for URL {url}.\n"
+
+    if not elements:
+        return f"Info: No matching elements found for type '{extract_type}' at {url}.\n"
+    
+    return "\n".join([tag.get_text(strip=True) for tag in elements]) + "\n"
+
+def main():
+    """
+    Main function to drive the scraping process for all configured colleges.
+    It iterates through each college, writes its data to a dedicated file.
+    """
+    colleges_to_scrape = [
+        {
+            "name": "Vignan Nirula",
+            "urls_data": vignannirula_urls_data,
+            "output_file": "vignannirula.txt",
+            "history_data": vignannirula_history_data
+        },
+        {
+            "name": "Vignan Lara",
+            "urls_data": vignanlara_urls_data,
+            "output_file": "vignanlara.txt",
+            "history_data": vignanlara_history_data
+        }
+    ]
+
+    for college in colleges_to_scrape:
+        print(f"--- Starting scrape for {college['name']} ---")
+        with open(college['output_file'], 'w', encoding='utf-8') as file:
+            # 1. Prepend static historical data
+            print(f"  > Writing static historical data for {college['name']}...")
+            file.write(college['history_data'])
+            file.write("\n\n")
+            
+            # 2. Scrape dynamic data from URLs
+            total_urls = len(college['urls_data'])
+            for i, entry in enumerate(college['urls_data']):
+                heading = entry.get('heading', 'No Heading')
+                url = entry['url'].strip()
+                extract_type = entry['extract_type']
+                class_name = entry.get('class')
+                
+                print(f"  > ({i+1}/{total_urls}) Scraping: {url}")
+                
+                file.write(f"=============================================== {heading} ===========================================\n\n")
+                content = fetch_and_extract(url, extract_type, class_name)
+                file.write(content)
+                file.write("\n\n")
+
+        print(f"--- Finished scraping for {college['name']}. Data saved to {college['output_file']} ---\n")
+
+if __name__ == "__main__":
+    main()
+
+--------------------------------------------------
+
+vercel.json :
+{
+  "version": 2,
+  "builds": [
+    {
+      "src": "app.py",
+      "use": "@vercel/python"
+    }
+  ],
+  "routes": [
+    {
+      "src": "/(.*)",
+      "dest": "/app.py"
+    }
+  ]
+}
+
+
+--------------------------------------------------
+
+Viva Guidance Document.pdf :
+<Could not read file: 'utf-8' codec can't decode byte 0x9c in position 146: invalid start byte>
+
+--------------------------------------------------
+
+.git\COMMIT_EDITMSG :
+v2
+
+
+--------------------------------------------------
+
+.git\config :
+[core]
+	repositoryformatversion = 0
+	filemode = false
+	bare = false
+	logallrefupdates = true
+	symlinks = false
+	ignorecase = true
+[remote "origin"]
+	url = https://github.com/ayyappavenkatasurya/College_AI_Chatbot.git
+	fetch = +refs/heads/*:refs/remotes/origin/*
+
+
+--------------------------------------------------
+
+.git\description :
+Unnamed repository; edit this file 'description' to name the repository.
+
+
+--------------------------------------------------
+
+.git\HEAD :
+ref: refs/heads/master
+
+
+--------------------------------------------------
+
+.git\index :
+<Could not read file: 'utf-8' codec can't decode byte 0xef in position 13: invalid continuation byte>
+
+--------------------------------------------------
+
+.git\hooks\applypatch-msg.sample :
+#!/bin/sh
+#
+# An example hook script to check the commit log message taken by
+# applypatch from an e-mail message.
+#
+# The hook should exit with non-zero status after issuing an
+# appropriate message if it wants to stop the commit.  The hook is
+# allowed to edit the commit message file.
+#
+# To enable this hook, rename this file to "applypatch-msg".
+
+. git-sh-setup
+commitmsg="$(git rev-parse --git-path hooks/commit-msg)"
+test -x "$commitmsg" && exec "$commitmsg" ${1+"$@"}
+:
+
+
+--------------------------------------------------
+
+.git\hooks\commit-msg.sample :
+#!/bin/sh
+#
+# An example hook script to check the commit log message.
+# Called by "git commit" with one argument, the name of the file
+# that has the commit message.  The hook should exit with non-zero
+# status after issuing an appropriate message if it wants to stop the
+# commit.  The hook is allowed to edit the commit message file.
+#
+# To enable this hook, rename this file to "commit-msg".
+
+# Uncomment the below to add a Signed-off-by line to the message.
+# Doing this in a hook is a bad idea in general, but the prepare-commit-msg
+# hook is more suited to it.
+#
+# SOB=$(git var GIT_AUTHOR_IDENT | sed -n 's/^\(.*>\).*$/Signed-off-by: \1/p')
+# grep -qs "^$SOB" "$1" || echo "$SOB" >> "$1"
+
+# This example catches duplicate Signed-off-by lines.
+
+test "" = "$(grep '^Signed-off-by: ' "$1" |
+	 sort | uniq -c | sed -e '/^[ 	]*1[ 	]/d')" || {
+	echo >&2 Duplicate Signed-off-by lines.
+	exit 1
+}
+
+
+--------------------------------------------------
+
+.git\hooks\fsmonitor-watchman.sample :
+#!/usr/bin/perl
+
+use strict;
+use warnings;
+use IPC::Open2;
+
+# An example hook script to integrate Watchman
+# (https://facebook.github.io/watchman/) with git to speed up detecting
+# new and modified files.
+#
+# The hook is passed a version (currently 2) and last update token
+# formatted as a string and outputs to stdout a new update token and
+# all files that have been modified since the update token. Paths must
+# be relative to the root of the working tree and separated by a single NUL.
+#
+# To enable this hook, rename this file to "query-watchman" and set
+# 'git config core.fsmonitor .git/hooks/query-watchman'
+#
+my ($version, $last_update_token) = @ARGV;
+
+# Uncomment for debugging
+# print STDERR "$0 $version $last_update_token\n";
+
+# Check the hook interface version
+if ($version ne 2) {
+	die "Unsupported query-fsmonitor hook version '$version'.\n" .
+	    "Falling back to scanning...\n";
+}
+
+my $git_work_tree = get_working_dir();
+
+my $retry = 1;
+
+my $json_pkg;
+eval {
+	require JSON::XS;
+	$json_pkg = "JSON::XS";
+	1;
+} or do {
+	require JSON::PP;
+	$json_pkg = "JSON::PP";
+};
+
+launch_watchman();
+
+sub launch_watchman {
+	my $o = watchman_query();
+	if (is_work_tree_watched($o)) {
+		output_result($o->{clock}, @{$o->{files}});
+	}
+}
+
+sub output_result {
+	my ($clockid, @files) = @_;
+
+	# Uncomment for debugging watchman output
+	# open (my $fh, ">", ".git/watchman-output.out");
+	# binmode $fh, ":utf8";
+	# print $fh "$clockid\n@files\n";
+	# close $fh;
+
+	binmode STDOUT, ":utf8";
+	print $clockid;
+	print "\0";
+	local $, = "\0";
+	print @files;
+}
+
+sub watchman_clock {
+	my $response = qx/watchman clock "$git_work_tree"/;
+	die "Failed to get clock id on '$git_work_tree'.\n" .
+		"Falling back to scanning...\n" if $? != 0;
+
+	return $json_pkg->new->utf8->decode($response);
+}
+
+sub watchman_query {
+	my $pid = open2(\*CHLD_OUT, \*CHLD_IN, 'watchman -j --no-pretty')
+	or die "open2() failed: $!\n" .
+	"Falling back to scanning...\n";
+
+	# In the query expression below we're asking for names of files that
+	# changed since $last_update_token but not from the .git folder.
+	#
+	# To accomplish this, we're using the "since" generator to use the
+	# recency index to select candidate nodes and "fields" to limit the
+	# output to file names only. Then we're using the "expression" term to
+	# further constrain the results.
+	my $last_update_line = "";
+	if (substr($last_update_token, 0, 1) eq "c") {
+		$last_update_token = "\"$last_update_token\"";
+		$last_update_line = qq[\n"since": $last_update_token,];
+	}
+	my $query = <<"	END";
+		["query", "$git_work_tree", {$last_update_line
+			"fields": ["name"],
+			"expression": ["not", ["dirname", ".git"]]
+		}]
+	END
+
+	# Uncomment for debugging the watchman query
+	# open (my $fh, ">", ".git/watchman-query.json");
+	# print $fh $query;
+	# close $fh;
+
+	print CHLD_IN $query;
+	close CHLD_IN;
+	my $response = do {local $/; <CHLD_OUT>};
+
+	# Uncomment for debugging the watch response
+	# open ($fh, ">", ".git/watchman-response.json");
+	# print $fh $response;
+	# close $fh;
+
+	die "Watchman: command returned no output.\n" .
+	"Falling back to scanning...\n" if $response eq "";
+	die "Watchman: command returned invalid output: $response\n" .
+	"Falling back to scanning...\n" unless $response =~ /^\{/;
+
+	return $json_pkg->new->utf8->decode($response);
+}
+
+sub is_work_tree_watched {
+	my ($output) = @_;
+	my $error = $output->{error};
+	if ($retry > 0 and $error and $error =~ m/unable to resolve root .* directory (.*) is not watched/) {
+		$retry--;
+		my $response = qx/watchman watch "$git_work_tree"/;
+		die "Failed to make watchman watch '$git_work_tree'.\n" .
+		    "Falling back to scanning...\n" if $? != 0;
+		$output = $json_pkg->new->utf8->decode($response);
+		$error = $output->{error};
+		die "Watchman: $error.\n" .
+		"Falling back to scanning...\n" if $error;
+
+		# Uncomment for debugging watchman output
+		# open (my $fh, ">", ".git/watchman-output.out");
+		# close $fh;
+
+		# Watchman will always return all files on the first query so
+		# return the fast "everything is dirty" flag to git and do the
+		# Watchman query just to get it over with now so we won't pay
+		# the cost in git to look up each individual file.
+		my $o = watchman_clock();
+		$error = $output->{error};
+
+		die "Watchman: $error.\n" .
+		"Falling back to scanning...\n" if $error;
+
+		output_result($o->{clock}, ("/"));
+		$last_update_token = $o->{clock};
+
+		eval { launch_watchman() };
+		return 0;
+	}
+
+	die "Watchman: $error.\n" .
+	"Falling back to scanning...\n" if $error;
+
+	return 1;
+}
+
+sub get_working_dir {
+	my $working_dir;
+	if ($^O =~ 'msys' || $^O =~ 'cygwin') {
+		$working_dir = Win32::GetCwd();
+		$working_dir =~ tr/\\/\//;
+	} else {
+		require Cwd;
+		$working_dir = Cwd::cwd();
+	}
+
+	return $working_dir;
+}
+
+
+--------------------------------------------------
+
+.git\hooks\post-update.sample :
+#!/bin/sh
+#
+# An example hook script to prepare a packed repository for use over
+# dumb transports.
+#
+# To enable this hook, rename this file to "post-update".
+
+exec git update-server-info
+
+
+--------------------------------------------------
+
+.git\hooks\pre-applypatch.sample :
+#!/bin/sh
+#
+# An example hook script to verify what is about to be committed
+# by applypatch from an e-mail message.
+#
+# The hook should exit with non-zero status after issuing an
+# appropriate message if it wants to stop the commit.
+#
+# To enable this hook, rename this file to "pre-applypatch".
+
+. git-sh-setup
+precommit="$(git rev-parse --git-path hooks/pre-commit)"
+test -x "$precommit" && exec "$precommit" ${1+"$@"}
+:
+
+
+--------------------------------------------------
+
+.git\hooks\pre-commit.sample :
+#!/bin/sh
+#
+# An example hook script to verify what is about to be committed.
+# Called by "git commit" with no arguments.  The hook should
+# exit with non-zero status after issuing an appropriate message if
+# it wants to stop the commit.
+#
+# To enable this hook, rename this file to "pre-commit".
+
+if git rev-parse --verify HEAD >/dev/null 2>&1
+then
+	against=HEAD
+else
+	# Initial commit: diff against an empty tree object
+	against=$(git hash-object -t tree /dev/null)
+fi
+
+# If you want to allow non-ASCII filenames set this variable to true.
+allownonascii=$(git config --type=bool hooks.allownonascii)
+
+# Redirect output to stderr.
+exec 1>&2
+
+# Cross platform projects tend to avoid non-ASCII filenames; prevent
+# them from being added to the repository. We exploit the fact that the
+# printable range starts at the space character and ends with tilde.
+if [ "$allownonascii" != "true" ] &&
+	# Note that the use of brackets around a tr range is ok here, (it's
+	# even required, for portability to Solaris 10's /usr/bin/tr), since
+	# the square bracket bytes happen to fall in the designated range.
+	test $(git diff-index --cached --name-only --diff-filter=A -z $against |
+	  LC_ALL=C tr -d '[ -~]\0' | wc -c) != 0
+then
+	cat <<\EOF
+Error: Attempt to add a non-ASCII file name.
+
+This can cause problems if you want to work with people on other platforms.
+
+To be portable it is advisable to rename the file.
+
+If you know what you are doing you can disable this check using:
+
+  git config hooks.allownonascii true
+EOF
+	exit 1
+fi
+
+# If there are whitespace errors, print the offending file names and fail.
+exec git diff-index --check --cached $against --
+
+
+--------------------------------------------------
+
+.git\hooks\pre-merge-commit.sample :
+#!/bin/sh
+#
+# An example hook script to verify what is about to be committed.
+# Called by "git merge" with no arguments.  The hook should
+# exit with non-zero status after issuing an appropriate message to
+# stderr if it wants to stop the merge commit.
+#
+# To enable this hook, rename this file to "pre-merge-commit".
+
+. git-sh-setup
+test -x "$GIT_DIR/hooks/pre-commit" &&
+        exec "$GIT_DIR/hooks/pre-commit"
+:
+
+
+--------------------------------------------------
+
+.git\hooks\pre-push.sample :
+#!/bin/sh
+
+# An example hook script to verify what is about to be pushed.  Called by "git
+# push" after it has checked the remote status, but before anything has been
+# pushed.  If this script exits with a non-zero status nothing will be pushed.
+#
+# This hook is called with the following parameters:
+#
+# $1 -- Name of the remote to which the push is being done
+# $2 -- URL to which the push is being done
+#
+# If pushing without using a named remote those arguments will be equal.
+#
+# Information about the commits which are being pushed is supplied as lines to
+# the standard input in the form:
+#
+#   <local ref> <local oid> <remote ref> <remote oid>
+#
+# This sample shows how to prevent push of commits where the log message starts
+# with "WIP" (work in progress).
+
+remote="$1"
+url="$2"
+
+zero=$(git hash-object --stdin </dev/null | tr '[0-9a-f]' '0')
+
+while read local_ref local_oid remote_ref remote_oid
+do
+	if test "$local_oid" = "$zero"
+	then
+		# Handle delete
+		:
+	else
+		if test "$remote_oid" = "$zero"
+		then
+			# New branch, examine all commits
+			range="$local_oid"
+		else
+			# Update to existing branch, examine new commits
+			range="$remote_oid..$local_oid"
+		fi
+
+		# Check for WIP commit
+		commit=$(git rev-list -n 1 --grep '^WIP' "$range")
+		if test -n "$commit"
+		then
+			echo >&2 "Found WIP commit in $local_ref, not pushing"
+			exit 1
+		fi
+	fi
+done
+
+exit 0
+
+
+--------------------------------------------------
+
+.git\hooks\pre-rebase.sample :
+#!/bin/sh
+#
+# Copyright (c) 2006, 2008 Junio C Hamano
+#
+# The "pre-rebase" hook is run just before "git rebase" starts doing
+# its job, and can prevent the command from running by exiting with
+# non-zero status.
+#
+# The hook is called with the following parameters:
+#
+# $1 -- the upstream the series was forked from.
+# $2 -- the branch being rebased (or empty when rebasing the current branch).
+#
+# This sample shows how to prevent topic branches that are already
+# merged to 'next' branch from getting rebased, because allowing it
+# would result in rebasing already published history.
+
+publish=next
+basebranch="$1"
+if test "$#" = 2
+then
+	topic="refs/heads/$2"
+else
+	topic=`git symbolic-ref HEAD` ||
+	exit 0 ;# we do not interrupt rebasing detached HEAD
+fi
+
+case "$topic" in
+refs/heads/??/*)
+	;;
+*)
+	exit 0 ;# we do not interrupt others.
+	;;
+esac
+
+# Now we are dealing with a topic branch being rebased
+# on top of master.  Is it OK to rebase it?
+
+# Does the topic really exist?
+git show-ref -q "$topic" || {
+	echo >&2 "No such branch $topic"
+	exit 1
+}
+
+# Is topic fully merged to master?
+not_in_master=`git rev-list --pretty=oneline ^master "$topic"`
+if test -z "$not_in_master"
+then
+	echo >&2 "$topic is fully merged to master; better remove it."
+	exit 1 ;# we could allow it, but there is no point.
+fi
+
+# Is topic ever merged to next?  If so you should not be rebasing it.
+only_next_1=`git rev-list ^master "^$topic" ${publish} | sort`
+only_next_2=`git rev-list ^master           ${publish} | sort`
+if test "$only_next_1" = "$only_next_2"
+then
+	not_in_topic=`git rev-list "^$topic" master`
+	if test -z "$not_in_topic"
+	then
+		echo >&2 "$topic is already up to date with master"
+		exit 1 ;# we could allow it, but there is no point.
+	else
+		exit 0
+	fi
+else
+	not_in_next=`git rev-list --pretty=oneline ^${publish} "$topic"`
+	/usr/bin/perl -e '
+		my $topic = $ARGV[0];
+		my $msg = "* $topic has commits already merged to public branch:\n";
+		my (%not_in_next) = map {
+			/^([0-9a-f]+) /;
+			($1 => 1);
+		} split(/\n/, $ARGV[1]);
+		for my $elem (map {
+				/^([0-9a-f]+) (.*)$/;
+				[$1 => $2];
+			} split(/\n/, $ARGV[2])) {
+			if (!exists $not_in_next{$elem->[0]}) {
+				if ($msg) {
+					print STDERR $msg;
+					undef $msg;
+				}
+				print STDERR " $elem->[1]\n";
+			}
+		}
+	' "$topic" "$not_in_next" "$not_in_master"
+	exit 1
+fi
+
+<<\DOC_END
+
+This sample hook safeguards topic branches that have been
+published from being rewound.
+
+The workflow assumed here is:
+
+ * Once a topic branch forks from "master", "master" is never
+   merged into it again (either directly or indirectly).
+
+ * Once a topic branch is fully cooked and merged into "master",
+   it is deleted.  If you need to build on top of it to correct
+   earlier mistakes, a new topic branch is created by forking at
+   the tip of the "master".  This is not strictly necessary, but
+   it makes it easier to keep your history simple.
+
+ * Whenever you need to test or publish your changes to topic
+   branches, merge them into "next" branch.
+
+The script, being an example, hardcodes the publish branch name
+to be "next", but it is trivial to make it configurable via
+$GIT_DIR/config mechanism.
+
+With this workflow, you would want to know:
+
+(1) ... if a topic branch has ever been merged to "next".  Young
+    topic branches can have stupid mistakes you would rather
+    clean up before publishing, and things that have not been
+    merged into other branches can be easily rebased without
+    affecting other people.  But once it is published, you would
+    not want to rewind it.
+
+(2) ... if a topic branch has been fully merged to "master".
+    Then you can delete it.  More importantly, you should not
+    build on top of it -- other people may already want to
+    change things related to the topic as patches against your
+    "master", so if you need further changes, it is better to
+    fork the topic (perhaps with the same name) afresh from the
+    tip of "master".
+
+Let's look at this example:
+
+		   o---o---o---o---o---o---o---o---o---o "next"
+		  /       /           /           /
+		 /   a---a---b A     /           /
+		/   /               /           /
+	       /   /   c---c---c---c B         /
+	      /   /   /             \         /
+	     /   /   /   b---b C     \       /
+	    /   /   /   /             \     /
+    ---o---o---o---o---o---o---o---o---o---o---o "master"
+
+
+A, B and C are topic branches.
+
+ * A has one fix since it was merged up to "next".
+
+ * B has finished.  It has been fully merged up to "master" and "next",
+   and is ready to be deleted.
+
+ * C has not merged to "next" at all.
+
+We would want to allow C to be rebased, refuse A, and encourage
+B to be deleted.
+
+To compute (1):
+
+	git rev-list ^master ^topic next
+	git rev-list ^master        next
+
+	if these match, topic has not merged in next at all.
+
+To compute (2):
+
+	git rev-list master..topic
+
+	if this is empty, it is fully merged to "master".
+
+DOC_END
+
+
+--------------------------------------------------
+
+.git\hooks\pre-receive.sample :
+#!/bin/sh
+#
+# An example hook script to make use of push options.
+# The example simply echoes all push options that start with 'echoback='
+# and rejects all pushes when the "reject" push option is used.
+#
+# To enable this hook, rename this file to "pre-receive".
+
+if test -n "$GIT_PUSH_OPTION_COUNT"
+then
+	i=0
+	while test "$i" -lt "$GIT_PUSH_OPTION_COUNT"
+	do
+		eval "value=\$GIT_PUSH_OPTION_$i"
+		case "$value" in
+		echoback=*)
+			echo "echo from the pre-receive-hook: ${value#*=}" >&2
+			;;
+		reject)
+			exit 1
+		esac
+		i=$((i + 1))
+	done
+fi
+
+
+--------------------------------------------------
+
+.git\hooks\prepare-commit-msg.sample :
+#!/bin/sh
+#
+# An example hook script to prepare the commit log message.
+# Called by "git commit" with the name of the file that has the
+# commit message, followed by the description of the commit
+# message's source.  The hook's purpose is to edit the commit
+# message file.  If the hook fails with a non-zero status,
+# the commit is aborted.
+#
+# To enable this hook, rename this file to "prepare-commit-msg".
+
+# This hook includes three examples. The first one removes the
+# "# Please enter the commit message..." help message.
+#
+# The second includes the output of "git diff --name-status -r"
+# into the message, just before the "git status" output.  It is
+# commented because it doesn't cope with --amend or with squashed
+# commits.
+#
+# The third example adds a Signed-off-by line to the message, that can
+# still be edited.  This is rarely a good idea.
+
+COMMIT_MSG_FILE=$1
+COMMIT_SOURCE=$2
+SHA1=$3
+
+/usr/bin/perl -i.bak -ne 'print unless(m/^. Please enter the commit message/..m/^#$/)' "$COMMIT_MSG_FILE"
+
+# case "$COMMIT_SOURCE,$SHA1" in
+#  ,|template,)
+#    /usr/bin/perl -i.bak -pe '
+#       print "\n" . `git diff --cached --name-status -r`
+# 	 if /^#/ && $first++ == 0' "$COMMIT_MSG_FILE" ;;
+#  *) ;;
+# esac
+
+# SOB=$(git var GIT_COMMITTER_IDENT | sed -n 's/^\(.*>\).*$/Signed-off-by: \1/p')
+# git interpret-trailers --in-place --trailer "$SOB" "$COMMIT_MSG_FILE"
+# if test -z "$COMMIT_SOURCE"
+# then
+#   /usr/bin/perl -i.bak -pe 'print "\n" if !$first_line++' "$COMMIT_MSG_FILE"
+# fi
+
+
+--------------------------------------------------
+
+.git\hooks\push-to-checkout.sample :
+#!/bin/sh
+
+# An example hook script to update a checked-out tree on a git push.
+#
+# This hook is invoked by git-receive-pack(1) when it reacts to git
+# push and updates reference(s) in its repository, and when the push
+# tries to update the branch that is currently checked out and the
+# receive.denyCurrentBranch configuration variable is set to
+# updateInstead.
+#
+# By default, such a push is refused if the working tree and the index
+# of the remote repository has any difference from the currently
+# checked out commit; when both the working tree and the index match
+# the current commit, they are updated to match the newly pushed tip
+# of the branch. This hook is to be used to override the default
+# behaviour; however the code below reimplements the default behaviour
+# as a starting point for convenient modification.
+#
+# The hook receives the commit with which the tip of the current
+# branch is going to be updated:
+commit=$1
+
+# It can exit with a non-zero status to refuse the push (when it does
+# so, it must not modify the index or the working tree).
+die () {
+	echo >&2 "$*"
+	exit 1
+}
+
+# Or it can make any necessary changes to the working tree and to the
+# index to bring them to the desired state when the tip of the current
+# branch is updated to the new commit, and exit with a zero status.
+#
+# For example, the hook can simply run git read-tree -u -m HEAD "$1"
+# in order to emulate git fetch that is run in the reverse direction
+# with git push, as the two-tree form of git read-tree -u -m is
+# essentially the same as git switch or git checkout that switches
+# branches while keeping the local changes in the working tree that do
+# not interfere with the difference between the branches.
+
+# The below is a more-or-less exact translation to shell of the C code
+# for the default behaviour for git's push-to-checkout hook defined in
+# the push_to_deploy() function in builtin/receive-pack.c.
+#
+# Note that the hook will be executed from the repository directory,
+# not from the working tree, so if you want to perform operations on
+# the working tree, you will have to adapt your code accordingly, e.g.
+# by adding "cd .." or using relative paths.
+
+if ! git update-index -q --ignore-submodules --refresh
+then
+	die "Up-to-date check failed"
+fi
+
+if ! git diff-files --quiet --ignore-submodules --
+then
+	die "Working directory has unstaged changes"
+fi
+
+# This is a rough translation of:
+#
+#   head_has_history() ? "HEAD" : EMPTY_TREE_SHA1_HEX
+if git cat-file -e HEAD 2>/dev/null
+then
+	head=HEAD
+else
+	head=$(git hash-object -t tree --stdin </dev/null)
+fi
+
+if ! git diff-index --quiet --cached --ignore-submodules $head --
+then
+	die "Working directory has staged changes"
+fi
+
+if ! git read-tree -u -m "$commit"
+then
+	die "Could not update working tree to new HEAD"
+fi
+
+
+--------------------------------------------------
+
+.git\hooks\sendemail-validate.sample :
+#!/bin/sh
+
+# An example hook script to validate a patch (and/or patch series) before
+# sending it via email.
+#
+# The hook should exit with non-zero status after issuing an appropriate
+# message if it wants to prevent the email(s) from being sent.
+#
+# To enable this hook, rename this file to "sendemail-validate".
+#
+# By default, it will only check that the patch(es) can be applied on top of
+# the default upstream branch without conflicts in a secondary worktree. After
+# validation (successful or not) of the last patch of a series, the worktree
+# will be deleted.
+#
+# The following config variables can be set to change the default remote and
+# remote ref that are used to apply the patches against:
+#
+#   sendemail.validateRemote (default: origin)
+#   sendemail.validateRemoteRef (default: HEAD)
+#
+# Replace the TODO placeholders with appropriate checks according to your
+# needs.
+
+validate_cover_letter () {
+	file="$1"
+	# TODO: Replace with appropriate checks (e.g. spell checking).
+	true
+}
+
+validate_patch () {
+	file="$1"
+	# Ensure that the patch applies without conflicts.
+	git am -3 "$file" || return
+	# TODO: Replace with appropriate checks for this patch
+	# (e.g. checkpatch.pl).
+	true
+}
+
+validate_series () {
+	# TODO: Replace with appropriate checks for the whole series
+	# (e.g. quick build, coding style checks, etc.).
+	true
+}
+
+# main -------------------------------------------------------------------------
+
+if test "$GIT_SENDEMAIL_FILE_COUNTER" = 1
+then
+	remote=$(git config --default origin --get sendemail.validateRemote) &&
+	ref=$(git config --default HEAD --get sendemail.validateRemoteRef) &&
+	worktree=$(mktemp --tmpdir -d sendemail-validate.XXXXXXX) &&
+	git worktree add -fd --checkout "$worktree" "refs/remotes/$remote/$ref" &&
+	git config --replace-all sendemail.validateWorktree "$worktree"
+else
+	worktree=$(git config --get sendemail.validateWorktree)
+fi || {
+	echo "sendemail-validate: error: failed to prepare worktree" >&2
+	exit 1
+}
+
+unset GIT_DIR GIT_WORK_TREE
+cd "$worktree" &&
+
+if grep -q "^diff --git " "$1"
+then
+	validate_patch "$1"
+else
+	validate_cover_letter "$1"
+fi &&
+
+if test "$GIT_SENDEMAIL_FILE_COUNTER" = "$GIT_SENDEMAIL_FILE_TOTAL"
+then
+	git config --unset-all sendemail.validateWorktree &&
+	trap 'git worktree remove -ff "$worktree"' EXIT &&
+	validate_series
+fi
+
+
+--------------------------------------------------
+
+.git\hooks\update.sample :
+#!/bin/sh
+#
+# An example hook script to block unannotated tags from entering.
+# Called by "git receive-pack" with arguments: refname sha1-old sha1-new
+#
+# To enable this hook, rename this file to "update".
+#
+# Config
+# ------
+# hooks.allowunannotated
+#   This boolean sets whether unannotated tags will be allowed into the
+#   repository.  By default they won't be.
+# hooks.allowdeletetag
+#   This boolean sets whether deleting tags will be allowed in the
+#   repository.  By default they won't be.
+# hooks.allowmodifytag
+#   This boolean sets whether a tag may be modified after creation. By default
+#   it won't be.
+# hooks.allowdeletebranch
+#   This boolean sets whether deleting branches will be allowed in the
+#   repository.  By default they won't be.
+# hooks.denycreatebranch
+#   This boolean sets whether remotely creating branches will be denied
+#   in the repository.  By default this is allowed.
+#
+
+# --- Command line
+refname="$1"
+oldrev="$2"
+newrev="$3"
+
+# --- Safety check
+if [ -z "$GIT_DIR" ]; then
+	echo "Don't run this script from the command line." >&2
+	echo " (if you want, you could supply GIT_DIR then run" >&2
+	echo "  $0 <ref> <oldrev> <newrev>)" >&2
+	exit 1
+fi
+
+if [ -z "$refname" -o -z "$oldrev" -o -z "$newrev" ]; then
+	echo "usage: $0 <ref> <oldrev> <newrev>" >&2
+	exit 1
+fi
+
+# --- Config
+allowunannotated=$(git config --type=bool hooks.allowunannotated)
+allowdeletebranch=$(git config --type=bool hooks.allowdeletebranch)
+denycreatebranch=$(git config --type=bool hooks.denycreatebranch)
+allowdeletetag=$(git config --type=bool hooks.allowdeletetag)
+allowmodifytag=$(git config --type=bool hooks.allowmodifytag)
+
+# check for no description
+projectdesc=$(sed -e '1q' "$GIT_DIR/description")
+case "$projectdesc" in
+"Unnamed repository"* | "")
+	echo "*** Project description file hasn't been set" >&2
+	exit 1
+	;;
+esac
+
+# --- Check types
+# if $newrev is 0000...0000, it's a commit to delete a ref.
+zero=$(git hash-object --stdin </dev/null | tr '[0-9a-f]' '0')
+if [ "$newrev" = "$zero" ]; then
+	newrev_type=delete
+else
+	newrev_type=$(git cat-file -t $newrev)
+fi
+
+case "$refname","$newrev_type" in
+	refs/tags/*,commit)
+		# un-annotated tag
+		short_refname=${refname##refs/tags/}
+		if [ "$allowunannotated" != "true" ]; then
+			echo "*** The un-annotated tag, $short_refname, is not allowed in this repository" >&2
+			echo "*** Use 'git tag [ -a | -s ]' for tags you want to propagate." >&2
+			exit 1
+		fi
+		;;
+	refs/tags/*,delete)
+		# delete tag
+		if [ "$allowdeletetag" != "true" ]; then
+			echo "*** Deleting a tag is not allowed in this repository" >&2
+			exit 1
+		fi
+		;;
+	refs/tags/*,tag)
+		# annotated tag
+		if [ "$allowmodifytag" != "true" ] && git rev-parse $refname > /dev/null 2>&1
+		then
+			echo "*** Tag '$refname' already exists." >&2
+			echo "*** Modifying a tag is not allowed in this repository." >&2
+			exit 1
+		fi
+		;;
+	refs/heads/*,commit)
+		# branch
+		if [ "$oldrev" = "$zero" -a "$denycreatebranch" = "true" ]; then
+			echo "*** Creating a branch is not allowed in this repository" >&2
+			exit 1
+		fi
+		;;
+	refs/heads/*,delete)
+		# delete branch
+		if [ "$allowdeletebranch" != "true" ]; then
+			echo "*** Deleting a branch is not allowed in this repository" >&2
+			exit 1
+		fi
+		;;
+	refs/remotes/*,commit)
+		# tracking branch
+		;;
+	refs/remotes/*,delete)
+		# delete tracking branch
+		if [ "$allowdeletebranch" != "true" ]; then
+			echo "*** Deleting a tracking branch is not allowed in this repository" >&2
+			exit 1
+		fi
+		;;
+	*)
+		# Anything else (is there anything else?)
+		echo "*** Update hook: unknown type of update to ref $refname of type $newrev_type" >&2
+		exit 1
+		;;
+esac
+
+# --- Finished
+exit 0
+
+
+--------------------------------------------------
+
+.git\info\exclude :
+# git ls-files --others --exclude-from=.git/info/exclude
+# Lines that start with '#' are comments.
+# For a project mostly in C, the following would be a good set of
+# exclude patterns (uncomment them if you want to use them):
+# *.[oa]
+# *~
+
+
+--------------------------------------------------
+
+.git\logs\HEAD :
+0000000000000000000000000000000000000000 7b731b5c84518f51c3ce38d6484008518c1064d0 ayyappavenkatasurya <ayyappanallamothu4@gmail.com> 1760525473 +0530	commit (initial): v2
+7b731b5c84518f51c3ce38d6484008518c1064d0 5410b9094a01c7ba6ddcd8977d557e9b6730168b ayyappavenkatasurya <ayyappanallamothu4@gmail.com> 1760526948 +0530	commit: v2
+5410b9094a01c7ba6ddcd8977d557e9b6730168b 1bdb733f37da26078ac1066af2d9c93e4a550337 ayyappavenkatasurya <ayyappanallamothu4@gmail.com> 1760529953 +0530	commit: v2
+1bdb733f37da26078ac1066af2d9c93e4a550337 f7643f79214fa337f9fda63e8ca7842e76ca99b7 ayyappavenkatasurya <ayyappanallamothu4@gmail.com> 1760530098 +0530	commit: v2
+
+
+--------------------------------------------------
+
+.git\logs\refs\heads\master :
+0000000000000000000000000000000000000000 7b731b5c84518f51c3ce38d6484008518c1064d0 ayyappavenkatasurya <ayyappanallamothu4@gmail.com> 1760525473 +0530	commit (initial): v2
+7b731b5c84518f51c3ce38d6484008518c1064d0 5410b9094a01c7ba6ddcd8977d557e9b6730168b ayyappavenkatasurya <ayyappanallamothu4@gmail.com> 1760526948 +0530	commit: v2
+5410b9094a01c7ba6ddcd8977d557e9b6730168b 1bdb733f37da26078ac1066af2d9c93e4a550337 ayyappavenkatasurya <ayyappanallamothu4@gmail.com> 1760529953 +0530	commit: v2
+1bdb733f37da26078ac1066af2d9c93e4a550337 f7643f79214fa337f9fda63e8ca7842e76ca99b7 ayyappavenkatasurya <ayyappanallamothu4@gmail.com> 1760530098 +0530	commit: v2
+
+
+--------------------------------------------------
+
+.git\logs\refs\remotes\origin\master :
+0000000000000000000000000000000000000000 7b731b5c84518f51c3ce38d6484008518c1064d0 ayyappavenkatasurya <ayyappanallamothu4@gmail.com> 1760525589 +0530	update by push
+7b731b5c84518f51c3ce38d6484008518c1064d0 5410b9094a01c7ba6ddcd8977d557e9b6730168b ayyappavenkatasurya <ayyappanallamothu4@gmail.com> 1760526961 +0530	update by push
+
+
+--------------------------------------------------
+
+.git\objects\02\b57dcfb88ad27683044d3d1dd6c8088a694a31 :
+<Could not read file: 'utf-8' codec can't decode byte 0xe5 in position 2: invalid continuation byte>
+
+--------------------------------------------------
+
+.git\objects\08\06fdf25b6f385006235d0b8905772ea29193e0 :
+<Could not read file: 'utf-8' codec can't decode bytes in position 2-3: invalid continuation byte>
+
+--------------------------------------------------
+
+.git\objects\09\5cb72296c89b1f2c39a50cd1eec0e4d05e0157 :
+<Could not read file: 'utf-8' codec can't decode bytes in position 2-3: invalid continuation byte>
+
+--------------------------------------------------
+
+.git\objects\0c\a24d21998eaa0c51b03c7aae0352ac2d5b909b :
+<Could not read file: 'utf-8' codec can't decode bytes in position 2-3: invalid continuation byte>
+
+--------------------------------------------------
+
+.git\objects\0c\ff229d86c55402810e1bacccf397db1b39969c :
+<Could not read file: 'utf-8' codec can't decode byte 0xed in position 2: invalid continuation byte>
+
+--------------------------------------------------
+
+.git\objects\1b\db733f37da26078ac1066af2d9c93e4a550337 :
+<Could not read file: 'utf-8' codec can't decode byte 0xad in position 2: invalid start byte>
+
+--------------------------------------------------
+
+.git\objects\20\e182b3d294c3a1a6d0c77c554e5ad423430525 :
+<Could not read file: 'utf-8' codec can't decode byte 0x82 in position 6: invalid start byte>
+
+--------------------------------------------------
+
+.git\objects\46\976938aecfdd4192ae56ee437358b565f903e6 :
+<Could not read file: 'utf-8' codec can't decode byte 0xb7 in position 8: invalid start byte>
+
+--------------------------------------------------
+
+.git\objects\49\2328bd953e697f8778bbf333afe185a9e9295e :
+<Could not read file: 'utf-8' codec can't decode byte 0xb6 in position 8: invalid start byte>
+
+--------------------------------------------------
+
+.git\objects\52\4cc2f03aede9c9e0d69aaa8807b610a3b7adbf :
+<Could not read file: 'utf-8' codec can't decode byte 0xb6 in position 8: invalid start byte>
+
+--------------------------------------------------
+
+.git\objects\54\10b9094a01c7ba6ddcd8977d557e9b6730168b :
+<Could not read file: 'utf-8' codec can't decode byte 0xad in position 2: invalid start byte>
+
+--------------------------------------------------
+
+.git\objects\57\53cc87752ff9fc2e0d494237f8dfe61c35096d :
+<Could not read file: 'utf-8' codec can't decode byte 0xcd in position 2: invalid continuation byte>
+
+--------------------------------------------------
+
+.git\objects\68\856f187b6b0f7d4dffb481997920e1502a52d0 :
+<Could not read file: 'utf-8' codec can't decode byte 0x8e in position 3: invalid start byte>
+
+--------------------------------------------------
+
+.git\objects\69\00781c2e9e5c4a5e5043df376a7180c743d084 :
+<Could not read file: 'utf-8' codec can't decode byte 0xd0 in position 18: invalid continuation byte>
+
+--------------------------------------------------
+
+.git\objects\70\ebbde5861d1766c489297eab1c5a4fd458e0b3 :
+<Could not read file: 'utf-8' codec can't decode byte 0xbc in position 2: invalid start byte>
+
+--------------------------------------------------
+
+.git\objects\7b\731b5c84518f51c3ce38d6484008518c1064d0 :
+<Could not read file: 'utf-8' codec can't decode byte 0xad in position 2: invalid start byte>
+
+--------------------------------------------------
+
+.git\objects\82\02f20eb8570a69918c7170a5edad417bf40d02 :
+<Could not read file: 'utf-8' codec can't decode byte 0xce in position 19: invalid continuation byte>
+
+--------------------------------------------------
+
+.git\objects\96\8a6d5dfb5a700e2cb5439c4df5889e80522ee6 :
+<Could not read file: 'utf-8' codec can't decode byte 0x9c in position 2: invalid start byte>
+
+--------------------------------------------------
+
+.git\objects\99\dab19e272375cc9f3432ef4fa829ba3a4fd08a :
+<Could not read file: 'utf-8' codec can't decode byte 0xdd in position 9: invalid continuation byte>
+
+--------------------------------------------------
+
+.git\objects\ae\a725846a47ffcd83e3f0ef347715be698fe69d :
+<Could not read file: 'utf-8' codec can't decode byte 0xcd in position 2: invalid continuation byte>
+
+--------------------------------------------------
+
+.git\objects\bf\d7e58bc77d3ae6047097943dc595a43c03ea37 :
+<Could not read file: 'utf-8' codec can't decode bytes in position 2-3: invalid continuation byte>
+
+--------------------------------------------------
+
+.git\objects\ca\6e941cbc79a8519bfef7475ea15c12cb0b5550 :
+<Could not read file: 'utf-8' codec can't decode byte 0xca in position 3: invalid continuation byte>
+
+--------------------------------------------------
+
+.git\objects\cc\aafd0b74b12122d40777dffaa8024511635417 :
+<Could not read file: 'utf-8' codec can't decode byte 0xca in position 3: invalid continuation byte>
+
+--------------------------------------------------
+
+.git\objects\cd\51fabe64843f910b52237af85a3995887b822a :
+<Could not read file: 'utf-8' codec can't decode byte 0xe5 in position 2: invalid continuation byte>
+
+--------------------------------------------------
+
+.git\objects\cf\d6a74c38872d284a849c066c5f5cf26d5fe4e0 :
+<Could not read file: 'utf-8' codec can't decode byte 0xcb in position 7: invalid continuation byte>
+
+--------------------------------------------------
+
+.git\objects\d8\a72eab547c90a86dbe33c63291505d279357ee :
+<Could not read file: 'utf-8' codec can't decode byte 0xbd in position 2: invalid start byte>
+
+--------------------------------------------------
+
+.git\objects\db\b0255f02e16e6d2fe60bf270762e4f2df2e55d :
+<Could not read file: 'utf-8' codec can't decode byte 0xcd in position 2: invalid continuation byte>
+
+--------------------------------------------------
+
+.git\objects\e2\36c33853ad989c8cc0b8b4d6a2d76526130278 :
+<Could not read file: 'utf-8' codec can't decode byte 0xd0 in position 18: invalid continuation byte>
+
+--------------------------------------------------
+
+.git\objects\f7\643f79214fa337f9fda63e8ca7842e76ca99b7 :
+<Could not read file: 'utf-8' codec can't decode byte 0xad in position 2: invalid start byte>
+
+--------------------------------------------------
+
+.git\objects\f8\6113c80432b7d07ec8704e9caf71084f4b1d20 :
+<Could not read file: 'utf-8' codec can't decode byte 0xe5 in position 2: invalid continuation byte>
+
+--------------------------------------------------
+
+.git\objects\f8\c73f592505603486625b8c9f7e3d43c112637f :
+<Could not read file: 'utf-8' codec can't decode byte 0xc1 in position 4: invalid start byte>
+
+--------------------------------------------------
+
+.git\objects\fb\6791d1c8ad2d6e55e3282ad57b59cbae5a4fc1 :
+<Could not read file: 'utf-8' codec can't decode byte 0xca in position 3: invalid continuation byte>
+
+--------------------------------------------------
+
+.git\refs\heads\master :
+f7643f79214fa337f9fda63e8ca7842e76ca99b7
+
+
+--------------------------------------------------
+
+.git\refs\remotes\origin\master :
+5410b9094a01c7ba6ddcd8977d557e9b6730168b
+
+
+--------------------------------------------------
+
+static\college.png :
+<Could not read file: 'utf-8' codec can't decode byte 0xff in position 0: invalid start byte>
+
+--------------------------------------------------
+
+static\favicon.ico :
+<Could not read file: 'utf-8' codec can't decode byte 0x9e in position 34: invalid start byte>
+
+--------------------------------------------------
+
+static\vignanlara.png :
+<Could not read file: 'utf-8' codec can't decode byte 0xff in position 0: invalid start byte>
+
+--------------------------------------------------
+
+templates\index.html :
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Vignan AI Chatbot</title>
+  <link rel="icon" type="image/x-icon" href="{{ url_for('static', filename='favicon.ico') }}">
+  <!-- Preconnect and Preload for external resources -->
+  <link rel="preconnect" href="https://cdnjs.cloudflare.com" crossorigin>
+  <link rel="preload" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" as="style">
+  <link rel="preload" href="https://cdnjs.cloudflare.com/ajax/libs/marked/4.0.2/marked.min.js" as="script">
+  <!-- External CSS for icons -->
+  <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" rel="stylesheet">
+  <!-- External JS library for Markdown parsing, loaded with defer -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/4.0.2/marked.min.js" defer></script>
+  <style>
+    :root {
+      --primary-color: #1877f2;
+      --secondary-color: #42b72a;
+      --bg-color: #f0f2f5;
+      --text-color: #050505;
+      --secondary-text: #65676b;
+      --white: #ffffff;
+      --code-bg: #f6f8fa;
+      --border-color: #e4e6eb;
+    }
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+    body {
+      background-color: var(--bg-color);
+      color: var(--text-color);
+      height: 100vh;
+      overflow: hidden;
+      line-height: 1.5;
+    }
+    .container {
+      max-width: 1400px;
+      margin: 0 auto;
+      padding: 0 16px;
+      height: 100%;
+    }
+    .navbar {
+      background-color: var(--white);
+      box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: 100%;
+      z-index: 100;
+      height: 60px;
+      display: flex;
+      align-items: center;
+    }
+    .nav-content {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .logo-container {
+        display: flex;
+        align-items: center;
+    }
+    .hamburger {
+      display: none;
+      cursor: pointer;
+      font-size: 1.5rem;
+      color: var(--primary-color);
+      margin-right: 20px;
+    }
+    @media (max-width: 768px) {
+      .hamburger {
+        display: block;
+      }
+    }
+    .logo {
+      color: var(--primary-color);
+      font-size: 1.5rem;
+      font-weight: bold;
+      text-decoration: none;
+      display: flex;
+      align-items: center;
+      cursor: pointer;
+    }
+    .logo-image {
+      width: 50px;
+      height: 50px;
+      border-radius: 50%;
+      object-fit: cover;
+      margin-right: 10px;
+      border: 2px solid black;
+      box-shadow: 0 2px 5px rgba(0, 0, 0, 0.2);
+      transition: transform 0.3s ease;
+    }
+    .logo-image:hover {
+      transform: scale(1.05);
+    }
+    .language-switcher {
+      display: flex;
+      gap: 8px;
+      padding: 0 12px;
+      justify-content: center;
+    }
+    .lang-btn {
+      background-color: transparent;
+      border: 1px solid var(--primary-color);
+      color: var(--primary-color);
+      padding: 6px 12px;
+      border-radius: 16px;
+      cursor: pointer;
+      font-weight: bold;
+      transition: background-color 0.2s, color 0.2s;
+      flex: 1;
+      text-align: center;
+    }
+    .lang-btn:hover {
+      background-color: #e7f3ff;
+    }
+    .lang-btn.active {
+      background-color: var(--primary-color);
+      color: var(--white);
+    }
+    .chat-wrapper {
+      display: flex;
+      height: calc(100vh - 60px);
+      margin-top: 60px;
+      gap: 20px;
+      padding: 20px 0;
+    }
+    .sidebar {
+      flex: 0 0 280px;
+      background: var(--white);
+      border-radius: 12px;
+      padding: 16px;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+      height: 100%;
+      overflow-y: auto;
+      transition: transform 0.3s ease-in-out;
+      display: flex;
+      flex-direction: column;
+    }
+    @media (max-width: 768px) {
+      .sidebar {
+        position: fixed;
+        top: 60px;
+        left: 0;
+        height: calc(100% - 60px);
+        width: 280px;
+        transform: translateX(-100%);
+        z-index: 200;
+      }
+      .sidebar.active {
+        transform: translateX(0);
+      }
+    }
+    .college-selector, .language-selector {
+        padding: 10px 0;
+        margin-bottom: 10px;
+        border-bottom: 1px solid var(--border-color);
+    }
+    .college-selector h4, .language-selector h4 {
+        margin-bottom: 12px;
+        font-size: 0.9rem;
+        color: var(--secondary-text);
+        text-transform: uppercase;
+        padding: 0 12px;
+    }
+    .college-option {
+        display: flex;
+        align-items: center;
+        margin-bottom: 8px;
+        cursor: pointer;
+        padding: 8px 12px;
+        border-radius: 6px;
+    }
+    .college-option:hover {
+        background-color: var(--bg-color);
+    }
+    .college-option input[type="radio"] {
+        margin-right: 10px;
+        accent-color: var(--primary-color);
+    }
+    .college-option label {
+        font-weight: 500;
+        cursor: pointer;
+    }
+    .sidebar-item {
+      display: flex;
+      align-items: center;
+      padding: 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: background 0.2s;
+      color: var(--text-color);
+      margin-bottom: 4px;
+    }
+    .sidebar-item:hover {
+      background: var(--bg-color);
+    }
+    .sidebar-item i {
+      margin-right: 12px;
+      color: var(--primary-color);
+      width: 20px;
+      text-align: center;
+    }
+    .sidebar-footer {
+      margin-top: auto;
+      padding-top: 16px;
+      border-top: 1px solid var(--border-color);
+      text-align: center;
+    }
+    .sidebar-footer p {
+      margin: 8px 0;
+      font-size: 0.9rem;
+      color: var(--secondary-text);
+    }
+    .social-icons {
+      display: flex;
+      justify-content: center;
+      gap: 15px;
+      margin: 10px 0;
+    }
+    .social-icons a {
+      font-size: 1.5rem;
+      text-decoration: none;
+    }
+    .chat-container {
+      flex: 1;
+      background: var(--white);
+      border-radius: 12px;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      min-width: 0;
+      position: relative;
+    }
+    .chat-header {
+      padding: 16px;
+      border-bottom: 1px solid var(--border-color);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .chat-messages {
+      flex: 1;
+      overflow-y: auto;
+      padding: 15px;
+      scroll-behavior: smooth;
+    }
+    .message {
+      display: flex;
+      margin-bottom: 20px;
+      align-items: flex-start;
+      animation: fadeIn 0.3s ease-in;
+    }
+    @keyframes fadeIn {
+      from { opacity: 0; transform: translateY(10px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .message.user {
+      flex-direction: row-reverse;
+    }
+    .message-content {
+      max-width: 70%;
+      padding: 12px 16px;
+      border-radius: 18px;
+      background: var(--bg-color);
+      word-wrap: break-word;
+      box-shadow: 0 1px 2px rgba(0,0,0,0.05);
+    }
+    .message.user .message-content {
+      background: var(--primary-color);
+      color: var(--white);
+    }
+    .message-content > *:first-child { margin-top: 0; }
+    .message-content > *:last-child { margin-bottom: 0; }
+    .message-content h1, .message-content h2, .message-content h3 { margin: 1.2em 0 0.6em; line-height: 1.3; font-weight: 600; }
+    .message-content h1 { font-size: 1.5em; }
+    .message-content h2 { font-size: 1.3em; }
+    .message-content p { margin: 0.8em 0; }
+    .message-content ul, .message-content ol { margin: 0.8em 0; padding-left: 1.5em; }
+    .message-content li { margin: 0.4em 0; }
+    .message-content table { border-collapse: collapse; margin: 1em 0; width: 100%; font-size: 0.95em; overflow-x: auto; display: block; }
+    .message-content th, .message-content td { border: 1px solid rgb(161,161,161); padding: 8px 12px; text-align: left; }
+    .message-content th { background-color: var(--bg-color); font-weight: 600; }
+    .message-content code { background-color: var(--code-bg); padding: 0.2em 0.4em; border-radius: 4px; font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace; font-size: 0.9em; }
+    .message-content pre { background-color: var(--code-bg); padding: 1em; border-radius: 8px; overflow-x: auto; margin: 1em 0; font-size: 0.9em; }
+    .message-content pre code { background-color: transparent; padding: 0; }
+    .chat-image { max-width: 50%; height: auto; border-radius: 8px; margin: 1em 0; }
+    @media (max-width: 768px) { .chat-image { max-width: 100%; } }
+    .pdf-button { padding: 10px 20px; background-color: var(--primary-color); color: var(--white); border: none; border-radius: 8px; cursor: pointer; font-size: 1rem; margin: 10px 0; }
+    .avatar { width: 30px; height: 30px; border-radius: 50%; background: var(--bg-color); display: flex; align-items: center; justify-content: center; margin: 0 10px; flex-shrink: 0; }
+    .avatar i { color: var(--primary-color); font-size: 1.1em; }
+    .chat-input {
+      padding: 12px;
+      border-top: 1px solid var(--border-color);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      position: relative;
+      padding-bottom: 50px;
+    }
+    .chat-input p { font-size: 0.8rem; color: var(--secondary-text); text-align: center; margin-top: 8px; position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%); width: calc(100% - 32px); }
+    .input-field { flex: 1; padding: 12px 16px; border: 1px solid rgb(162, 162, 162); border-radius: 24px; font-size: 1rem; transition: border-color 0.2s; min-width: 0; height: 45px; }
+    .input-field:focus { outline: none; border-color: var(--primary-color); }
+    .send-button {
+      background: var(--primary-color);
+      color: var(--white);
+      border: none;
+      padding: 0 16px;
+      height: 45px;
+      border-radius: 24px;
+      cursor: pointer;
+      transition: background-color 0.2s;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .send-button:hover { background-color: #1666d8; }
+    #robotIcon {
+        background-color: var(--bg-color);
+        border: 1px solid var(--border-color);
+        width: 45px;
+        height: 45px;
+        border-radius: 50%;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: var(--primary-color);
+        cursor: pointer;
+        transition: background-color 0.3s, color 0.3s;
+        flex-shrink: 0;
+        font-size: 1.2rem;
+    }
+    #robotIcon:hover {
+        background-color: #e7f3ff;
+    }
+    #robotIcon.listening {
+        background-color: #ff4136;
+        color: var(--white);
+    }
+    .typing-indicator { text-align: center; color: rgb(108, 108, 108); padding: 8px; display: none; font-weight: bold; }
+    .dots { display: inline-block; margin-left: 4px; }
+    .dot { display: inline-block; width: 6px; height: 6px; margin: 0 2px; background-color: var(--secondary-text); border-radius: 50%; animation: blink 1.4s infinite both; }
+    .dots .dot:nth-child(1) { animation-delay: 0s; }
+    .dots .dot:nth-child(2) { animation-delay: 0.2s; }
+    .dots .dot:nth-child(3) { animation-delay: 0.4s; }
+    @keyframes blink { 0%, 20% { opacity: 0; } 50% { opacity: 1; } 100% { opacity: 0; } }
+    @media (max-width: 768px) {
+        .chat-wrapper { padding: 12px 0; }
+        .chat-container { height: calc(100vh - 72px); }
+        .message-content { max-width: 90%; }
+        .chat-input { padding-bottom: 60px; }
+        .chat-input p { bottom: 35px; }
+    }
+    @media (max-width: 480px) {
+      .send-text {
+        display: none;
+      }
+      .send-button {
+        padding: 0;
+        width: 45px;
+        justify-content: center;
+      }
+    }
+    .about-container { flex: 1; background: var(--white); border-radius: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); padding: 20px; display: none; overflow-y: auto; }
+    .about-container h2 { margin-bottom: 20px; } .about-container p { margin-bottom: 12px; line-height: 1.8; }
+    .back-button { padding: 10px 20px; background-color: var(--primary-color); color: var(--white); border: none; border-radius: 8px; cursor: pointer; font-size: 1rem; }
+    .modal { display: none; position: fixed; z-index: 1000; left: 0; top: 0; width: 100%; height: 100%; overflow: auto; background-color: rgba(0,0,0,0.7); }
+    .modal-content { position: relative; background-color: #fff; margin: 5% auto; padding: 0; border-radius: 8px; max-width: 800px; width: 90%; height: 90%; }
+    .modal-close { color: #aaa; position: absolute; top: 10px; right: 20px; font-size: 28px; font-weight: bold; cursor: pointer; z-index: 1001; }
+    .modal-content iframe { width: 100%; height: 100%; border: none; }
+    .about-content i { margin-right: 12px; color: var(--primary-color); width: 20px; text-align: center; }
+  </style>
+</head>
+<body>
+  <nav class="navbar">
+    <div class="container nav-content">
+      <div class="logo-container">
+          <span class="hamburger" id="hamburger">
+              <i class="fas fa-bars"></i>
+          </span>
+          <a href="#" class="logo" id="logo">
+              <img src="" alt="College Logo" class="logo-image" id="logoImage" loading="lazy">
+              <span id="logoText">Vignan Nirula AI</span>
+          </a>
+      </div>
+      <!-- Language switcher was here, now moved to sidebar -->
+    </div>
+  </nav>
+
+  <div class="container chat-wrapper">
+    <aside class="sidebar" id="sidebar">
+      <!-- College Selector -->
+      <div class="college-selector">
+        <h4>Select College</h4>
+        <div class="college-option">
+          <input type="radio" id="college-vignannirula" name="college" value="vignannirula" checked>
+          <label for="college-vignannirula">Vignan Nirula</label>
+        </div>
+        <div class="college-option">
+          <input type="radio" id="college-vignanlara" name="college" value="vignanlara">
+          <label for="college-vignanlara">Vignan Lara</label>
+        </div>
+      </div>
+
+      <!-- Language Selector -->
+      <div class="language-selector">
+        <h4>Select Language</h4>
+        <div class="language-switcher">
+          <button class="lang-btn active" data-lang-code="en-US" data-lang-prompt="English">EN</button>
+          <button class="lang-btn" data-lang-code="te-IN" data-lang-prompt="Telugu">తెలుగు</button>
+          <button class="lang-btn" data-lang-code="hi-IN" data-lang-prompt="Hindi">हिंदी</button>
+        </div>
+      </div>
+
+      <!-- Sidebar Navigation Items -->
+      <div class="sidebar-item" data-message="Home">
+        <i class="fas fa-home"></i>
+        <span>Home</span>
+      </div>
+      <div class="sidebar-item" data-message="About">
+        <i class="fas fa-info-circle"></i>
+        <span>About</span>
+      </div>
+      <div class="sidebar-item" data-message="Academics">
+        <i class="fas fa-graduation-cap"></i>
+        <span>Academics</span>
+      </div>
+      <div class="sidebar-item" data-message="Schedule">
+        <i class="fas fa-calendar"></i>
+        <span>Schedule</span>
+      </div>
+      <div class="sidebar-item" data-message="Courses">
+        <i class="fas fa-book"></i>
+        <span>Courses</span>
+      </div>
+      <div class="sidebar-item" data-message="Feedback">
+        <i class="fas fa-comment-dots"></i>
+        <span>Feedback</span>
+      </div>
+      
+      <!-- Sidebar Footer -->
+      <div class="sidebar-footer">
+        <p>Connect with us:</p>
+        <div class="social-icons">
+          <a href="#" title="WhatsApp" style="color:#25D366;"><i class="fab fa-whatsapp"></i></a>
+          <a href="#" title="LinkedIn" style="color:#0077B5;"><i class="fab fa-linkedin"></i></a>
+          <a href="#" title="facebook" style="color:#3d6dff;"><i class="fab fa-facebook"></i></a>
+          <a href="#" title="Instagram" style="color:#ff0090;"><i class="fab fa-instagram"></i></a>
+          <a href="#" title="Twitter" style="color:#000000;"><i class="fa-brands fa-x-twitter"></i></a>
+        </div>
+        <p>Version: 2.2</p>
+      </div>
+    </aside>
+
+    <!-- Main Chat Container -->
+    <main class="chat-container" id="chatContainer">
+      <div class="chat-messages" id="chatMessages">
+        <!-- Initial welcome message will be populated by JavaScript -->
+      </div>
+      <div class="typing-indicator" id="typingIndicator">
+        <span class="typing-text">Vignan Nirula AI typing</span>
+        <span class="dots">
+          <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+        </span>
+      </div>
+      <div class="chat-input">
+        <input type="text" class="input-field" id="userInput" placeholder="Type your message here...">
+        <button id="robotIcon" title="Use Voice">
+            <i class="fa-solid fa-microphone-lines"></i>
+        </button>
+        <button class="send-button" id="sendButton" title="Send Message">
+          <i class="fas fa-paper-plane"></i>
+          <span class="send-text">Send</span>
+        </button>
+        <p id="disclaimerText">Vignan Nirula AI sometimes makes mistakes.</p>
+      </div>
+    </main>
+
+    <!-- About Page Container -->
+    <main class="about-container" id="aboutContainer">
+      <div class="about-header">
+        <h2><i class="fas fa-info-circle"></i> About</h2>
+      </div>
+      <div class="about-content">
+        <p><i class="fas fa-rocket"></i> <strong>Our Mission:</strong> This AI's mission is to provide instant access to academic resources for college students.</p>
+        <p><i class="fas fa-cogs"></i> <strong>Technology:</strong> Using advanced natural language processing (NLP), this AI understands your queries and guides you through vast amounts of college information.</p>
+        <p><i class="fas fa-users"></i> <strong>Our Commitment:</strong> We are committed to continuously updating the AI's data and improving its performance to support your academic success.</p>
+      </div>
+      <br>
+      <button class="back-button" id="backToChat"><i class="fas fa-arrow-left"></i> Back to Chat</button>
+    </main>
+  </div>
+
+  <!-- PDF Viewer Modal -->
+  <div id="modal" class="modal">
+    <div class="modal-content">
+      <span class="modal-close" id="modalClose">&times;</span>
+      <iframe id="modal-iframe" src=""></iframe>
+    </div>
+  </div>
+
+<script>
+document.addEventListener('DOMContentLoaded', function() {
+    // --- DOM Elements ---
+    const chatMessages = document.getElementById('chatMessages');
+    const userInput = document.getElementById('userInput');
+    const typingIndicator = document.getElementById('typingIndicator');
+    const sendButton = document.getElementById('sendButton');
+    const hamburger = document.getElementById('hamburger');
+    const sidebar = document.getElementById('sidebar');
+    const modal = document.getElementById('modal');
+    const modalIframe = document.getElementById('modal-iframe');
+    const modalClose = document.getElementById('modalClose');
+    const logo = document.getElementById('logo');
+    const chatContainer = document.getElementById('chatContainer');
+    const aboutContainer = document.getElementById('aboutContainer');
+    const backToChat = document.getElementById('backToChat');
+    const robotIcon = document.getElementById('robotIcon');
+    const logoImage = document.getElementById('logoImage');
+    const logoText = document.getElementById('logoText');
+    const typingText = document.querySelector('.typing-text');
+    const disclaimerText = document.getElementById('disclaimerText');
+    const collegeSelectors = document.querySelectorAll('input[name="college"]');
+    const langButtons = document.querySelectorAll('.lang-btn');
+    const socialIconsContainer = document.querySelector('.social-icons');
+
+    // --- College Configuration ---
+    const collegeConfig = {
+        'vignannirula': {
+            logo: "{{ url_for('static', filename='college.png') }}",
+            chatbotName: 'Vignan Nirula AI',
+            welcomeMessage: "👋 Hi! I'm Vignan Nirula AI, an assistant for the Institute of Technology & Science for Women. Ask me about courses, admissions, faculty, and more. How can I help you today?",
+            socials: {
+                whatsapp: "#",
+                linkedin: "https://www.linkedin.com/school/vignan-s-nirula-institute-of-technology-science-for-women/",
+                facebook: "https://www.facebook.com/VignanNirula/",
+                instagram: "https://www.instagram.com/vignannirula/",
+                twitter: "https://twitter.com/vignannirula"
+            }
+        },
+        'vignanlara': {
+            logo: "{{ url_for('static', filename='vignanlara.png') }}",
+            chatbotName: 'Vignan Lara AI',
+            welcomeMessage: "👋 Hello! I'm Vignan Lara AI, your guide to Vignan's LARA Institute. Ask me anything about the college. How can I help you?",
+            socials: {
+                whatsapp: "#",
+                linkedin: "https://www.linkedin.com/school/vignan-s-lara-institute-of-technology-science/",
+                facebook: "https://www.facebook.com/VignanLaraOfficial/",
+                instagram: "https://www.instagram.com/vignanlaraofficial/",
+                twitter: "https://twitter.com/vignanlara"
+            }
+        }
+    };
+    
+    // --- Global State ---
+    let abortController = null;
+    let conversationHistory = "";
+    let currentLanguageCode = 'en-US';
+    let currentLanguagePrompt = 'English';
+    let currentCollege = 'vignannirula';
+    let isRecognizing = false;
+
+    // --- Speech Recognition ---
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    let recognition;
+    if (SpeechRecognition) {
+        recognition = new SpeechRecognition();
+        recognition.continuous = false;
+        recognition.lang = currentLanguageCode;
+        recognition.interimResults = false;
+        recognition.onstart = () => { isRecognizing = true; robotIcon.classList.add('listening'); robotIcon.innerHTML = `<i class="fas fa-stop"></i>`; };
+        recognition.onresult = (event) => { userInput.value = event.results[0][0].transcript; userInput.focus(); };
+        recognition.onerror = (event) => { console.error('Speech recognition error:', event.error); addMessage('Microphone error. Please check permissions and try again.', false); };
+        recognition.onend = () => { isRecognizing = false; robotIcon.classList.remove('listening'); robotIcon.innerHTML = `<i class="fa-solid fa-microphone-lines"></i>`; };
+    } else {
+        robotIcon.style.display = 'none';
+    }
+
+    // --- Core Functions ---
+    function updateCollegeUI(collegeId) {
+        const config = collegeConfig[collegeId];
+        if (!config) return;
+        currentCollege = collegeId;
+        logoImage.src = config.logo;
+        logoText.textContent = config.chatbotName;
+        document.title = `${config.chatbotName} Chatbot`;
+        typingText.textContent = `${config.chatbotName} typing`;
+        disclaimerText.textContent = `${config.chatbotName} sometimes makes mistakes.`;
+        
+        chatMessages.innerHTML = '';
+        
+        addMessage(config.welcomeMessage, false);
+        conversationHistory = `Assistant: ${config.welcomeMessage}\n`;
+
+        const links = config.socials;
+        socialIconsContainer.querySelector('a[title="WhatsApp"]').href = links.whatsapp;
+        socialIconsContainer.querySelector('a[title="LinkedIn"]').href = links.linkedin;
+        socialIconsContainer.querySelector('a[title="facebook"]').href = links.facebook;
+        socialIconsContainer.querySelector('a[title="Instagram"]').href = links.instagram;
+        socialIconsContainer.querySelector('a[title="Twitter"]').href = links.twitter;
+    }
+
+    async function sendMessage() {
+        const message = userInput.value.trim();
+        if (!message) return;
+
+        userInput.disabled = true;
+        addMessage(message, true);
+        conversationHistory += `User: ${message}\n`;
+        userInput.value = '';
+        typingIndicator.style.display = 'block';
+        requestAnimationFrame(() => chatMessages.scrollTop = chatMessages.scrollHeight);
+
+        abortController = new AbortController();
+        sendButton.innerHTML = `<i class="fas fa-stop"></i><span class="send-text">Stop</span>`;
+
+        try {
+            const payload = { 
+                message, 
+                prev_message: conversationHistory,
+                language: currentLanguagePrompt,
+                college: currentCollege
+            };
+            const response = await fetch('/api/chat', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+                signal: abortController.signal
+            });
+
+            if (!response.ok) throw new Error(`HTTP error! Status: ${response.status}`);
+            const data = await response.json();
+            if (data.status === 'success') {
+                conversationHistory += `Assistant: ${data.response}\n`;
+                addMessage(data.response, false);
+            } else {
+                addMessage(data.response || 'An error occurred.', false);
+            }
+        } catch (error) {
+            if (error.name !== 'AbortError') {
+                console.error('Error:', error);
+                addMessage('A network error occurred. Please check your connection and try again.', false);
+            } else {
+                addMessage('Request cancelled.', false);
+            }
+        } finally {
+            typingIndicator.style.display = 'none';
+            abortController = null;
+            sendButton.innerHTML = `<i class="fas fa-paper-plane"></i><span class="send-text">Send</span>`;
+            userInput.disabled = false;
+            if (window.innerWidth > 768) userInput.focus();
+        }
+    }
+
+    function addMessage(content, isUser) {
+        const messageDiv = document.createElement('div');
+        messageDiv.className = `message ${isUser ? 'user' : ''}`;
+        const avatar = `<div class="avatar"><i class="fa-solid ${isUser ? 'fa-user-astronaut' : 'fa-volleyball'}"></i></div>`;
+        const messageContent = document.createElement('div');
+        messageContent.className = 'message-content';
+
+        if (isUser) {
+            messageContent.textContent = content;
+        } else {
+            messageContent.innerHTML = marked.parse(content);
+            messageContent.querySelectorAll('a').forEach(link => {
+                if (/\.(jpeg|jpg|gif|png|bmp|webp)(\?.*)?$/i.test(link.href)) {
+                    const img = document.createElement('img');
+                    img.src = link.href;
+                    img.alt = 'Image';
+                    img.className = 'chat-image';
+                    img.loading = 'lazy';
+                    link.parentNode.replaceChild(img, link);
+                } else if (/\.(pdf)(\?.*)?$/i.test(link.href)) {
+                    const button = document.createElement('button');
+                    button.textContent = 'View Document';
+                    button.className = 'pdf-button';
+                    button.onclick = () => openModal(link.href);
+                    link.parentNode.replaceChild(button, link);
+                } else {
+                    link.target = '_blank';
+                    link.rel = 'noopener noreferrer';
+                }
+            });
+        }
+        messageDiv.innerHTML = avatar;
+        messageDiv.appendChild(messageContent);
+        chatMessages.appendChild(messageDiv);
+        requestAnimationFrame(() => messageDiv.scrollIntoView({ behavior: 'smooth', block: 'end' }));
+    }
+    
+    function openModal(url) {
+        modal.style.display = 'block';
+        modalIframe.src = url;
+    }
+
+    // --- Event Listeners ---
+    sendButton.addEventListener('click', () => { abortController ? abortController.abort() : sendMessage(); });
+    userInput.addEventListener('keypress', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); } });
+    logo.addEventListener('click', (e) => { e.preventDefault(); location.reload(); });
+    hamburger.addEventListener('click', (e) => { e.stopPropagation(); sidebar.classList.toggle('active'); });
+    document.addEventListener('click', (e) => { if (window.innerWidth <= 768 && !sidebar.contains(e.target) && !hamburger.contains(e.target)) { sidebar.classList.remove('active'); } });
+    
+    collegeSelectors.forEach(selector => selector.addEventListener('change', (event) => {
+        updateCollegeUI(event.target.value);
+        if (window.innerWidth <= 768) sidebar.classList.remove('active');
+    }));
+
+    langButtons.forEach(button => button.addEventListener('click', () => {
+        langButtons.forEach(btn => btn.classList.remove('active'));
+        button.classList.add('active');
+        currentLanguageCode = button.dataset.langCode;
+        currentLanguagePrompt = button.dataset.langPrompt;
+        if (recognition) recognition.lang = currentLanguageCode;
+    }));
+
+    robotIcon.addEventListener('click', () => {
+        if (recognition) isRecognizing ? recognition.stop() : recognition.start();
+    });
+
+    sidebar.addEventListener('click', (e) => {
+        const target = e.target.closest('.sidebar-item');
+        if (!target) return;
+        const message = target.dataset.message;
+        sidebar.classList.remove('active');
+        if (message === 'Home') { chatContainer.style.display = 'flex'; aboutContainer.style.display = 'none'; } 
+        else if (message === 'About') { chatContainer.style.display = 'none'; aboutContainer.style.display = 'block'; }
+        else if (message === 'Feedback') { window.open('https://docs.google.com/forms/d/e/1FAIpQLSf30XYCQqD5wlO24d6CwknU6ZFGcMpCXhBSMoTAu89epgb0kg/viewform?usp=dialog', '_blank'); }
+        else { userInput.value = `Tell me about ${message}`; sendMessage(); }
+    });
+
+    backToChat.addEventListener('click', () => { aboutContainer.style.display = 'none'; chatContainer.style.display = 'flex'; });
+    modalClose.onclick = () => { modal.style.display = 'none'; modalIframe.src = ""; };
+    window.onclick = (event) => { if (event.target === modal) { modal.style.display = 'none'; modalIframe.src = ""; } };
+    
+    // --- Initialization ---
+    updateCollegeUI(currentCollege);
+});
+</script>
+</body>
+</html>
+
+--------------------------------------------------
+
